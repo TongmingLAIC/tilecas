@@ -1,0 +1,53 @@
+cff-version: 1.2.0
+message: "If you use TileCas, please cite the accompanying manuscript."
+type: software
+title: "TileCas: Cascading Kernel Development Across Programming Abstractions"
+authors:
+  - family-names: Xiao
+    given-names: Xinyu
+    affiliation: Fudan University
+    email: xinyuxiao2024@gmail.com
+  - family-names: Song
+    given-names: Zihe
+    affiliation: University of Texas at Dallas
+    email: zihe.song@utdallas.edu
+  - family-names: Ran
+    given-names: Dezhi
+    affiliation: Peking University / Beijing Tongming Lake Information Technology Application Innovation Center
+    email: dezhiran@pku.edu.cn
+  - family-names: Yang
+    given-names: Wei
+    affiliation: Fudan University
+    email: yang_wei@fudan.edu.cn
+  - family-names: Xie
+    given-names: Tao
+    affiliation: Peking University / Fudan University
+    email: taoxie@pku.edu.cn
+repository-code: "https://github.com/TongmingLAIC/tilecas"
+url: "https://arxiv.org/abs/2610.14740"
+license: MIT
+keywords:
+  - accelerator kernels
+  - coding agents
+  - programming abstractions
+  - TileLang
+  - Ascend
+  - ROCm
+preferred-citation:
+  type: article
+  title: "TileCas: Cascading Kernel Development Across Programming Abstractions"
+  authors:
+    - family-names: Xiao
+      given-names: Xinyu
+    - family-names: Song
+      given-names: Zihe
+    - family-names: Ran
+      given-names: Dezhi
+    - family-names: Yang
+      given-names: Wei
+    - family-names: Xie
+      given-names: Tao
+  journal: "arXiv preprint arXiv:2610.14740"
+  year: 2026
+  doi: "10.48550/arXiv.2610.14740"
+  url: "https://arxiv.org/abs/2610.14740"
