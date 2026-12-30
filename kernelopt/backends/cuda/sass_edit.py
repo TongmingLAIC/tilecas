@@ -108,3 +108,128 @@ def patch(parent, output, entry, arch, edits, disassemble):
     for position, instruction in expected.items():
         if observed[position][:3] != instruction:
             raise ValueError(f"Patched instruction did not round-trip at {position:#x}")
+
+
+def memory_schedule(decoded, arch):
+    """Static issue order and nearest local Hopper wait. No CFG or cycle model.
+
+    The same barrier may cover several producers. Clear it at the first
+    encoded wait and stop tracking at labels or control transfers.
+    """
+    hopper = arch in ("sm_90", "sm_90a")
+    accesses, spans = [], []
+    pending = {}
+    block = None
+    span = {}
+    group_mma = 0
+    for index, (pc, (text, _, high, label)) in enumerate(decoded.items()):
+        words = text.split()
+        opcode = words[int(words[0].startswith("@"))]
+        op = opcode.split(".")[0]
+        if label != block:
+            block = label
+            pending.clear()
+        if hopper:
+            wait = (high >> 52) & 63
+            for slot in tuple(pending):
+                if wait & (1 << slot):
+                    if span and "first_load_wait" not in span:
+                        span.update(first_load_wait=hex(pc), loads_before_wait=span["loads"])
+                    for start, access in pending.pop(slot):
+                        access.update(wait_pc=hex(pc), wait_op=opcode, intervening=index - start - 1)
+        if not span:
+            span = dict(start=hex(pc), loads=0, stores=0, async_copies=0, mma=0, loads_before_store=0,
+                        branches=0, shuffles=0, shared_loads=0, shared_stores=0,
+                        tma_loads=0, tma_stores=0, bulk_loads=0, bulk_stores=0, wg_waits=0)
+        if op in ("BRA", "BRX", "JMP", "JMX"):
+            span["branches"] += 1
+        elif op == "SHFL":
+            span["shuffles"] += 1
+        elif op in ("LDS", "LDSM"):
+            span["shared_loads"] += 1
+        elif op in ("STS", "STSM"):
+            span["shared_stores"] += 1
+        elif op in ("UTMALDG", "TMALDG"):
+            span["tma_loads"] += 1
+        elif op in ("UTMASTG", "TMASTG"):
+            span["tma_stores"] += 1
+        elif opcode.startswith(("UBLKCP.S.G", "BLKCP.S.G")):
+            span["bulk_loads"] += 1
+        elif opcode.startswith(("UBLKCP.G.S", "BLKCP.G.S")):
+            span["bulk_stores"] += 1
+        elif opcode.startswith("WARPGROUP.DEPBAR"):
+            span["wg_waits"] += 1
+            span.setdefault("mma_between_waits", []).append(group_mma)
+            depth = re.search(r"WARPGROUP\.DEPBAR\.LE\s+gsb\d+,\s*(0x[0-9a-f]+|\d+)\s*$", text)
+            span.setdefault("wg_wait_keep", []).append(int(depth[1], 0) if depth else None)
+            group_mma = 0
+            if "first_mma" in span and "first_wg_wait" not in span:
+                span.update(first_wg_wait=hex(pc), tma_before_wait=span["tma_loads"])
+        if op in ("LDG", "STG", "LDGSTS"):
+            access = dict(pc=hex(pc), instruction=text)
+            accesses.append(access)
+            if op == "LDG":
+                span["loads"] += 1
+                if not span["stores"]:
+                    span["loads_before_store"] += 1
+                slot = (high >> 46) & 7
+                if hopper and slot < 6:
+                    access.update(write_barrier=slot, wait_pc=None)
+                    pending.setdefault(slot, []).append((index, access))
+            elif op == "STG":
+                span["stores"] += 1
+            else:
+                span["async_copies"] += 1
+        elif op in ("HMMA", "IMMA", "DMMA", "HGMMA", "QGMMA", "IGMMA"):
+            if not span["mma"]:
+                span.update(first_mma=hex(pc), loads_before_mma=span["loads"],
+                            tma_before_mma=span["tma_loads"])
+            span["mma"] += 1
+            if op in ("HGMMA", "QGMMA", "IGMMA"):
+                group_mma += 1
+        if op in ("BRA", "BRX", "JMP", "JMX", "CALL", "RET", "EXIT", "BSYNC"):
+            pending.clear()
+        if op in ("BAR", "BARWARPSYNC", "UCGABAR_WAIT", "CGABAR_WAIT"):
+            group_mma = 0
+            spans.append(dict(**span, barrier=hex(pc), barrier_op=opcode))
+            span = {}
+    if span and any(v for k, v in span.items() if k not in ("start", "branches")):
+        spans.append(dict(**span, barrier=None))
+    return dict(global_accesses=accesses, barrier_spans=spans)
+
+
+def compare_instructions(parent, candidate, arch):
+    """Compare decoded words at matching PCs, including scheduling bits.
+
+    A moved instruction counts as a change. Equal words do not prove equal
+    launch settings, relocations, shared layouts, or constant data.
+    """
+    from collections import Counter
+
+    def opcodes(decoded):
+        counts = Counter()
+        for instruction, *_ in decoded.values():
+            tokens = instruction.split()
+            counts[tokens[int(tokens[0].startswith("@"))]] += 1
+        return counts
+
+    old, new = opcodes(parent), opcodes(candidate)
+    changes = {op: new[op] - old[op] for op in sorted(old.keys() | new.keys()) if new[op] != old[op]}
+    pcs = sorted(pc for pc in parent.keys() | candidate.keys()
+                 if pc not in parent or pc not in candidate or parent[pc][1:3] != candidate[pc][1:3])
+    result = dict(parent_count=len(parent), candidate_count=len(candidate),
+                  same_instruction_words=not pcs, changed_pcs=len(pcs), opcode_delta=changes)
+    if pcs:
+        start = pcs[0]
+        def describe(entry):
+            if start not in entry:
+                return None
+            asm, low, high, _ = entry[start]
+            return dict(instruction=asm, low=hex(low), high=hex(high))
+        result["first_difference"] = dict(pc=hex(start), parent=describe(parent), candidate=describe(candidate))
+    if arch in ("sm_90", "sm_90a"):
+        result["scheduling_only_pcs"] = sum(
+            pc in parent and pc in candidate and parent[pc][1] == candidate[pc][1]
+            and not ((parent[pc][2] ^ candidate[pc][2]) & ~SCHEDULING) for pc in pcs
+        )
+    return result
