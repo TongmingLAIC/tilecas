@@ -7,8 +7,6 @@ from pathlib import Path
 import shlex
 import subprocess
 
-import torch
-
 from sass_edit import patch
 
 
@@ -26,6 +24,21 @@ def tool(name):
     return str(Path(root) / "bin" / name) if root else name
 
 
+def jit_options(kernel):
+    """Mirror the JIT's pass-config then per-kernel flag order."""
+    config = getattr(kernel, "pass_configs", None) or {}
+    flags = []
+    for group in (config.get("tl.device_compile_flags"), getattr(kernel, "compile_flags", None)):
+        if group:
+            flags.extend([group] if isinstance(group, str) else group)
+    level = config.get("tl.ptxas_register_usage_level")
+    return {
+        "fast_math": bool(config.get("tl.enable_fast_math")),
+        "compile_flags": flags,
+        "ptxas_flags": [] if level is None else [f"--register-usage-level={int(level)}"],
+    }
+
+
 def compile_ptx(source, output, spec, arch):
     from tilelang.env import CUTLASS_INCLUDE_DIR, TILELANG_TEMPLATE_PATH
 
@@ -33,14 +46,14 @@ def compile_ptx(source, output, spec, arch):
     for option in spec["compile_flags"]:
         flags.extend(shlex.split(option))
     subprocess.run([
-        tool("nvcc"), "-std=c++17", f"-arch={arch}", "--ptx", "-lineinfo", "-w",
+        tool("nvcc"), "-std=c++20", f"-arch={arch}", "--ptx", "-lineinfo", "-w",
         "-I", CUTLASS_INCLUDE_DIR, "-I", TILELANG_TEMPLATE_PATH,
         *flags, str(source), "-o", str(output),
     ], check=True)
 
 
-def assemble(ptx, output, arch):
-    subprocess.run([tool("ptxas"), f"-arch={arch}", str(ptx), "-o", str(output)], check=True)
+def assemble(ptx, output, arch, flags=()):
+    subprocess.run([tool("ptxas"), f"-arch={arch}", *flags, str(ptx), "-o", str(output)], check=True)
 
 
 def disassemble(cubin):
@@ -64,7 +77,7 @@ def build(root, layer, artifacts):
             edits = json.loads((root / f"{stem}.sass.json").read_text())
             patch(parent, cubin, spec["entry"], arch, edits, disassemble)
         else:
-            assemble(ptx, cubin, arch)
+            assemble(ptx, cubin, arch, spec.get("ptxas_flags", ()))
         (artifacts / f"{stem}.sass").write_text(disassemble(cubin))
     return program
 
@@ -80,8 +93,32 @@ class Driver:
         self.module_load = self.bind("cuModuleLoad", C.POINTER(ptr), C.c_char_p)
         self.module_unload = self.bind("cuModuleUnload", ptr)
         self.get_function = self.bind("cuModuleGetFunction", C.POINTER(ptr), ptr, C.c_char_p)
+        self.get_attribute = self.bind("cuFuncGetAttribute", C.POINTER(C.c_int), C.c_int, ptr)
         self.attribute = self.bind("cuFuncSetAttribute", ptr, C.c_int, C.c_int)
         self.launch = self.bind("cuLaunchKernel", ptr, *([uint] * 7), ptr, C.POINTER(ptr), ptr)
+
+    def cooperative_limit(self, func, threads, shared_bytes):
+        """Query actual cooperative residency for a non-cluster kernel."""
+        integer = C.c_int
+        out = C.POINTER(integer)
+        device, supported, sms, active = integer(), integer(), integer(), integer()
+        self.bind("cuCtxGetDevice", out)(C.byref(device))
+        attribute = self.bind("cuDeviceGetAttribute", out, integer, integer)
+        attribute(C.byref(supported), 95, device)  # COOPERATIVE_LAUNCH
+        if not supported.value:
+            return 0
+        attribute(C.byref(sms), 16, device)  # MULTIPROCESSOR_COUNT
+        occupancy = self.bind("cuOccupancyMaxActiveBlocksPerMultiprocessor",
+                              out, C.c_void_p, integer, C.c_size_t)
+        occupancy(C.byref(active), func, threads, shared_bytes)
+        return active.value * sms.value
+
+    def launch_cooperative(self, func, gx, gy, gz, bx, by, bz, smem, stream, params):
+        if not hasattr(self, "_cooperative"):
+            ptr = C.c_void_p
+            self._cooperative = self.bind("cuLaunchCooperativeKernel", ptr, *([C.c_uint] * 7),
+                                          ptr, C.POINTER(ptr))
+        self._cooperative(func, gx, gy, gz, bx, by, bz, smem, stream, params)
 
     def bind(self, name, *argtypes):
         function = getattr(self.library, name)
@@ -101,6 +138,7 @@ class Driver:
 
 class Runtime:
     def __init__(self, program, artifacts):
+        import torch
         # A real allocation ensures PyTorch has made the primary context current.
         torch.empty(1, device="cuda")
         self.driver = Driver()
@@ -123,11 +161,13 @@ class Runtime:
 
     def close(self):
         if self.modules:
+            import torch
             torch.cuda.synchronize()
         while self.modules:
             self.driver.module_unload(self.modules.pop())
 
     def __call__(self, *inputs):
+        import torch
         values = dict(zip(self.program["inputs"], inputs, strict=True))
         stream = torch.cuda.current_stream()
         for entry, spec in zip(self.functions, self.program["kernels"], strict=True):
@@ -147,7 +187,7 @@ class Runtime:
                     raise ValueError(f"{name} does not match the static CUDA tensor ABI")
                 arguments.append(C.c_void_p(tensor.data_ptr()))
             pointers = (C.c_void_p * len(arguments))(
-                *(C.cast(C.byref(value), C.c_void_p) for value in arguments)
+                *(C.addressof(value) for value in arguments)
             )
             self.driver.launch(entry, *spec["grid"], *spec["block"], spec["shared_bytes"],
                                stream.cuda_stream, pointers, None)

@@ -11,7 +11,7 @@ import tempfile
 
 import torch
 
-from layer_runtime import build, SCALARS
+from layer_runtime import build, jit_options, SCALARS
 from module_loader import load
 from sass_edit import instructions
 
@@ -135,8 +135,7 @@ def kernel_spec(kernel, args, results, names):
         "entry": str(attrs["global_symbol"]), "grid": grid, "block": block,
         "shared_bytes": int(attrs.get("dyn_shared_memory_buf", 0)),
         "params": [params[param.name] for param in device.params],
-        "fast_math": bool((kernel.pass_configs or {}).get("tl.enable_fast_math")),
-        "compile_flags": list(kernel.compile_flags or []),
+        **jit_options(kernel),
     }
 
 

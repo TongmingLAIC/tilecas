@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 
 
@@ -124,14 +125,18 @@ def export(source, reference, destination):
                 raise ValueError("kernel ABI is not a static contiguous tensor ABI")
             params.append({"value": names[id(value)], "shape": shape, "dtype": str(value.dtype).removeprefix("torch.")})
         arch = str(kernel.target.attrs["arch"])
-        compiler = [export_compiler(get_nvcc_compiler), "-std=c++17", "-w", "-Xcudafe", "--diag_suppress=177",
+        compiler = [export_compiler(get_nvcc_compiler), "-std=c++20", "-w", "-Xcudafe", "--diag_suppress=177",
                     "--compiler-options", "-fPIC", "-lineinfo", "--shared", "-lcuda",
                     "-gencode", f"arch=compute_{arch.removeprefix('sm_')},code={arch}",
                     "-I" + CUTLASS_INCLUDE_DIR, "-I" + TILELANG_TEMPLATE_PATH]
         if configs.get("tl.enable_fast_math", False):
             compiler.append("--use_fast_math")
-        for flag in kernel.compile_flags or []:
-            compiler.extend(flag.split())
+        for group in (configs.get("tl.device_compile_flags"), kernel.compile_flags):
+            for flag in ([group] if isinstance(group, str) else group or []):
+                compiler.extend(shlex.split(flag))
+        level = configs.get("tl.ptxas_register_usage_level")
+        if level is not None:
+            compiler.append(f"--ptxas-options=--register-usage-level={int(level)}")
         program["kernels"].append({"source": name, "params": params, "compiler": compiler})
         (destination / f"kernel_{index}.tir").write_text(kernel.prim_func.script())
         start = code.find(generated)
